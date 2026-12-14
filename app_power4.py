@@ -1,0 +1,391 @@
+"""Método Power 4 - Escáner de Swing Trading + Paper Trading (Streamlit)."""
+import math
+import numpy as np
+import pandas as pd
+import streamlit as st
+import yfinance as yf
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+
+st.set_page_config(page_title="Power 4", page_icon="📈", layout="wide")
+
+DEFAULT_TICKERS = (
+    "AAPL MSFT NVDA AMZN GOOGL META TSLA AVGO COST NFLX AMD ADBE CSCO PEP QCOM "
+    "TXN INTU AMAT ISRG BKNG ADP GILD MU LRCX PANW KLAC SNPS CDNS MELI JPM V MA "
+    "UNH XOM JNJ PG HD WMT BAC KO LLY ABBV CVX MRK CRM ORCL ACN MCD LIN ABT TMO "
+    "DIS NKE CAT GS HON UBER PYPL INTC PFE"
+)
+ACCOUNTS = {10000: 60, 20000: 120, 50000: 150, 100000: 300}
+ERRORS = ["Ninguno", "Entrada anticipada", "Entrada tardía", "No fijar stop",
+          "Error de plataforma", "Presentación de resultados", "Entrada impulsiva"]
+STAGE_NAME = {1: "E1 Base", 2: "E2 Alcista", 3: "E3 Techo", 4: "E4 Bajista"}
+MIRROR_STAGE = {1: 3, 2: 4, 3: 1, 4: 2}
+
+
+# ---------------------------------------------------------------- datos
+def _clean(df):
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    return df[["Open", "High", "Low", "Close", "Volume"]].dropna()
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_one(ticker):
+    df = yf.download(ticker, period="5y", auto_adjust=True, progress=False)
+    return _clean(df) if len(df) else df
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_many(tickers):
+    raw = yf.download(list(tickers), period="5y", auto_adjust=True,
+                      group_by="ticker", progress=False, threads=True)
+    out = {}
+    for t in tickers:
+        try:
+            d = raw[t] if isinstance(raw.columns, pd.MultiIndex) else raw
+            d = d[["Open", "High", "Low", "Close", "Volume"]].dropna()
+            if len(d):
+                out[t] = d
+        except Exception:
+            pass
+    return out
+
+
+def weekly(d):
+    return d.resample("W-FRI").agg({"Open": "first", "High": "max", "Low": "min",
+                                    "Close": "last", "Volume": "sum"}).dropna()
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def earnings_soon(ticker):
+    """Devuelve la fecha si hay resultados en los próximos 10 días."""
+    try:
+        cal = yf.Ticker(ticker).calendar
+        dates = cal.get("Earnings Date", []) if isinstance(cal, dict) else []
+        today = pd.Timestamp.today().normalize()
+        for d in dates:
+            days = (pd.Timestamp(d) - today).days
+            if 0 <= days <= 10:
+                return str(pd.Timestamp(d).date())
+    except Exception:
+        pass
+    return None
+
+
+# ---------------------------------------------------------------- estructura
+def mirror(d, s):
+    """Para cortos se refleja el gráfico y se reutiliza la lógica de largos."""
+    O, H, L, C = (d[c].values.astype(float) for c in ["Open", "High", "Low", "Close"])
+    return (O, H, L, C) if s == 1 else (-O, -L, -H, -C)
+
+
+def pivots(a, k=3, hi=True):
+    out = []
+    for i in range(k, len(a) - k):
+        left, right = a[i - k:i], a[i + 1:i + k + 1]
+        if hi and a[i] > left.max() and a[i] > right.max():
+            out.append(i)
+        if not hi and a[i] < left.min() and a[i] < right.min():
+            out.append(i)
+    return out
+
+
+def stage(O, H, L, C):
+    """Etapa en el gráfico (espejado: 2 = tendencia a favor)."""
+    c = pd.Series(C)
+    s20, s40 = c.rolling(20).mean().values, c.rolling(40).mean().values
+    if np.isnan(s40[-1]) or np.isnan(s20[-16]):
+        return 1
+    g20 = (s20[-1] - s20[-6]) / abs(s20[-6])
+    g40 = (s40[-1] - s40[-6]) / abs(s40[-6])
+    piv = pivots(L, 3, False)
+    ok = (not piv) or C[-1] >= L[piv[-1]]
+    if g20 > 0.004 and g40 > 0 and C[-1] > s20[-1] - 0.03 * abs(s20[-1]) and ok:
+        return 2
+    if g20 < -0.004 and g40 < 0 and C[-1] < s20[-1]:
+        return 4
+    prev = (s20[-6] - s20[-16]) / abs(s20[-16])
+    return 3 if prev > 0 else 1
+
+
+def real_stage(d, side="LARGO"):
+    s = 1 if side == "LARGO" else -1
+    st_ = stage(*mirror(d, s))
+    return st_ if s == 1 else MIRROR_STAGE[st_]
+
+
+# ---------------------------------------------------------------- patrón PC1 / PV1
+def analyze(dd, dw, side, R, min_vol, allow_exc=False):
+    s = 1 if side == "LARGO" else -1
+    if len(dd) < 210 or len(dw) < 60:
+        return None
+    if dd["Volume"].rolling(20).mean().iloc[-1] < min_vol:
+        return None
+    if stage(*mirror(dw, s)) != 2 or stage(*mirror(dd, s)) != 2:
+        return None
+    O, H, L, C = mirror(dd, s)
+    n, i = 0, len(H) - 1
+    while i > 0 and H[i] < H[i - 1]:
+        n, i = n + 1, i - 1
+    sw = i  # vela del máximo del swing
+    if not (3 <= n <= 5 or (allow_exc and n in (2, 6))):
+        return None
+
+    rng = H - L
+    avg = pd.Series(rng).rolling(20).mean().values
+    sma20 = pd.Series(C).rolling(20).mean().values
+
+    entry = s * H[-1] * (1 + 0.003 * s)
+    stop = s * min(L[-1], L[-2]) * (1 - 0.01 * s)
+    real_sma = s * sma20[-1]
+    dist = abs(entry - real_sma) / abs(real_sma) * 100
+    if dist > 4.0:
+        return None
+    risk = abs(entry - stop)
+    if risk == 0:
+        return None
+
+    # Exclusiones (regla del retest)
+    flags = []
+    j = sw + 1
+    ov = [max(0, (min(H[k], H[k - 1]) - max(L[k], L[k - 1])) / max(rng[k], 1e-9))
+          for k in range(sw + 1, len(H))]
+    if np.mean(ov) > 0.65:
+        flags.append("Inhalación congestionada")
+    if j < len(H) and rng[j] >= 2 * avg[sw] and C[j] < O[j] and abs(C[j] - O[j]) / max(rng[j], 1e-9) > 0.7:
+        flags.append("Arranca con GVS")
+    if j < len(H) and O[j] < L[sw]:
+        flags.append("Arranca con hueco profesional")
+    if sw >= 8 and (C[sw] - C[sw - 8]) / abs(C[sw - 8]) > 0.20:
+        flags.append("Impulso previo muy vertical")
+    prev_piv = [H[k] for k in pivots(H, 3, True) if k < sw - 3 and k > sw - 45]
+    if any(abs(H[sw] - h) / abs(h) < 0.015 for h in prev_piv):
+        flags.append("Posible doble máximo")
+    if flags:
+        return None
+
+    # Potenciadores
+    body = abs(C[-1] - O[-1])
+    ranges_ok = rng[-1] <= np.min(rng[-4:-1]) or body <= 0.25 * rng[-1]
+    pots = []
+    if min(O[-1], C[-1]) - L[-1] > body:
+        pots.append("Cola de giro")
+    if C[-1] > O[-1]:
+        pots.append("Cambio de poder")
+    if ranges_ok:
+        pots.append("Vela estrecha")
+    if any(abs(L[-1] - h) / abs(h) <= 0.015 for h in [H[k] for k in pivots(H, 3, True) if k < sw]):
+        pots.append("Nivel menor")
+    lo_body = np.minimum(O, C)[max(0, sw - 20):sw].min()
+    hi_body = np.maximum(O, C)[sw]
+    pull_low = np.minimum(O, C)[sw + 1:].min()
+    retr = (hi_body - pull_low) / (hi_body - lo_body) if hi_body > lo_body else 0
+    if 0.4 <= retr <= 0.6:
+        pots.append("Retroceso 40-60%")
+    if dist <= 3.0:
+        pots.append("Entorno MMS20")
+    score = 20 + 10 * len(pots)
+
+    # Objetivo mínimo: extremo relevante previo a la izquierda
+    cands = [s * H[k] for k in pivots(H, 3, True) if (s * H[k] - entry) * s > 0]
+    target = min(cands, key=lambda v: abs(v - entry)) if cands else s * H[-120:].max()
+
+    close_real = float(dd["Close"].iloc[-1])
+    return {
+        "Ticker": "", "Lado": side, "Puntos": score, "Cierre": round(close_real, 2),
+        "Velas": n, "Dist MMS20 %": round(dist, 2), "Entrada": round(entry, 2),
+        "Stop": round(stop, 2), "Objetivo": round(float(target), 2),
+        "Riesgo %": round(risk / entry * 100, 2),
+        "R/B": round(abs(target - entry) / risk, 2),
+        "Acciones": math.floor(R / risk), "Retroceso %": round(retr * 100),
+        "Potenciadores": ", ".join(pots) or "-",
+    }
+
+
+# ---------------------------------------------------------------- gráficos
+def make_fig(d, title, levels=None, bars=130):
+    c = d["Close"]
+    sma = {n: c.rolling(n).mean() for n in (20, 40, 200)}
+    vsma = d["Volume"].rolling(20).mean()
+    t = d.tail(bars)
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.75, 0.25], vertical_spacing=0.03)
+    fig.add_trace(go.Candlestick(x=t.index, open=t.Open, high=t.High, low=t.Low, close=t.Close,
+                                 name="Precio"), row=1, col=1)
+    for n, col in ((20, "green"), (40, "orange"), (200, "blue")):
+        fig.add_trace(go.Scatter(x=t.index, y=sma[n].loc[t.index], name=f"MMS{n}",
+                                 line=dict(color=col, width=1.5)), row=1, col=1)
+    fig.add_trace(go.Bar(x=t.index, y=t.Volume, name="Volumen", marker_color="gray"), row=2, col=1)
+    fig.add_trace(go.Scatter(x=t.index, y=vsma.loc[t.index], name="MMS20 vol",
+                             line=dict(color="red", width=1)), row=2, col=1)
+    for name, val, col in (levels or []):
+        fig.add_hline(y=val, line_dash="dash", line_color=col, annotation_text=name, row=1, col=1)
+    fig.update_layout(title=title, xaxis_rangeslider_visible=False, height=480,
+                      margin=dict(l=5, r=5, t=40, b=5), legend=dict(orientation="h"))
+    return fig
+
+
+# ---------------------------------------------------------------- UI
+st.title("📈 Método Power 4")
+st.caption("Swing trading 2-10 días · Datos yfinance (precios ajustados) · Paper trading. "
+           "Herramienta educativa, no es asesoramiento financiero.")
+
+# Contexto de mercado
+with st.container():
+    cols = st.columns(2)
+    for col, (sym, nm) in zip(cols, (("^GSPC", "S&P 500"), ("^NDX", "NASDAQ 100"))):
+        try:
+            dm = get_one(sym)
+            col.metric(nm, f"S: {STAGE_NAME[real_stage(weekly(dm))]}",
+                       f"D: {STAGE_NAME[real_stage(dm)]}", delta_color="off")
+        except Exception:
+            col.metric(nm, "sin datos")
+    st.info("Recuerda: 95% de las operaciones a favor de tendencia y solo 5% contra tendencia.")
+
+with st.sidebar:
+    st.header("Parámetros")
+    cap = st.selectbox("Capital virtual (€)", list(ACCOUNTS), format_func=lambda x: f"{x:,} €")
+    R = st.number_input("Riesgo máximo R (€)", value=float(ACCOUNTS[cap]), step=10.0)
+    min_vol = st.number_input("Liquidez mín. (MMS20 volumen)", value=300000, step=50000)
+    allow_exc = st.checkbox("Permitir 2 o 6 velas (excepcional)")
+
+tab1, tab2, tab3, tab4 = st.tabs(["🔎 Escáner", "📊 Visor", "🧮 Calculadora", "📒 Diario"])
+
+# --- 1. Escáner
+with tab1:
+    tick_txt = st.text_area("Tickers (separados por espacio)", DEFAULT_TICKERS, height=100)
+    sides = st.multiselect("Lados", ["LARGO", "CORTO"], default=["LARGO", "CORTO"])
+    if st.button("Escanear mercado", type="primary"):
+        tickers = tuple(dict.fromkeys(t.strip().upper() for t in tick_txt.split() if t.strip()))
+        with st.spinner("Descargando datos..."):
+            data = get_many(tickers)
+        rows, bar = [], st.progress(0.0)
+        for k, (t, dd) in enumerate(data.items()):
+            bar.progress((k + 1) / len(data))
+            try:
+                dw = weekly(dd)
+                for sd in sides:
+                    r = analyze(dd, dw, sd, R, min_vol, allow_exc)
+                    if r:
+                        r["Ticker"] = t
+                        e = earnings_soon(t)
+                        r["Resultados"] = f"🔴 {e} PROHIBIDO mantener" if e else "OK"
+                        rows.append(r)
+            except Exception:
+                continue
+        bar.empty()
+        st.session_state["scan"] = (pd.DataFrame(rows).sort_values("Puntos", ascending=False)
+                                    if rows else pd.DataFrame())
+        st.session_state["scanned"] = len(data)
+    if "scan" in st.session_state:
+        res = st.session_state["scan"]
+        st.caption(f"Acciones analizadas: {st.session_state['scanned']}")
+        if res.empty:
+            st.warning("Sin oportunidades activas hoy con estos filtros.")
+        else:
+            st.dataframe(res, use_container_width=True, hide_index=True)
+
+# --- 2. Visor
+with tab2:
+    scan = st.session_state.get("scan", pd.DataFrame())
+    default = scan["Ticker"].iloc[0] if len(scan) else "AAPL"
+    c1, c2 = st.columns(2)
+    tk = c1.text_input("Ticker", default).upper().strip()
+    side_v = c2.radio("Lado", ["LARGO", "CORTO"], horizontal=True)
+    if tk:
+        dd = get_one(tk)
+        if len(dd) < 60:
+            st.error("No hay datos suficientes para ese ticker.")
+        else:
+            dw = weekly(dd)
+            lv = None
+            r = analyze(dd, dw, side_v, R, min_vol, allow_exc) if len(dd) >= 210 else None
+            if r:
+                lv = [("Entrada", r["Entrada"], "green"), ("Stop", r["Stop"], "red"),
+                      ("Objetivo", r["Objetivo"], "blue")]
+                st.success(f"Señal activa · {r['Puntos']} pts · {r['Potenciadores']}")
+            else:
+                st.caption("Sin señal Power 4 activa para este ticker y lado.")
+            e = earnings_soon(tk)
+            if e:
+                st.error(f"Presenta resultados pronto ({e}) — Prohibido mantener posición")
+            st.caption(f"Semanal: {STAGE_NAME[real_stage(dw, side_v)]} · Diario: {STAGE_NAME[real_stage(dd, side_v)]}")
+            f1, f2 = make_fig(dw, f"{tk} — Semanal", lv, 120), make_fig(dd, f"{tk} — Diario", lv, 130)
+            if st.toggle("2 columnas (PC)", value=False):
+                a, b = st.columns(2)
+                a.plotly_chart(f1, use_container_width=True)
+                b.plotly_chart(f2, use_container_width=True)
+            else:
+                st.plotly_chart(f1, use_container_width=True)
+                st.plotly_chart(f2, use_container_width=True)
+
+# --- 3. Calculadora
+with tab3:
+    st.subheader("Calculadora de riesgo y lote")
+    side_c = st.radio("Lado", ["LARGO", "CORTO"], horizontal=True, key="sc")
+    c1, c2 = st.columns(2)
+    entry = c1.number_input("Entrada", value=100.0, step=0.1)
+    stop = c2.number_input("Stop", value=94.0 if side_c == "LARGO" else 106.0, step=0.1)
+    target = st.number_input("Objetivo mínimo (opcional)", value=0.0, step=0.1)
+    risk = abs(entry - stop)
+    if risk > 0:
+        shares = math.floor(R / risk)
+        rp = risk / entry * 100
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Acciones", shares)
+        m2.metric("Riesgo posición", f"{rp:.2f}%")
+        m3.metric("Capital", f"{shares * entry:,.0f} €")
+        if rp <= 7:
+            st.success("Riesgo dentro del rango (óptimo 6%-7%).")
+        elif rp <= 12:
+            st.warning("Riesgo 7%-12%: descartar o reducir lote.")
+        else:
+            st.error("Riesgo > 12%: descartar la operación.")
+        if target:
+            st.metric("Relación Recompensa/Riesgo", f"{abs(target - entry) / risk:.2f}")
+    st.table(pd.DataFrame({"Cuenta (€)": list(ACCOUNTS), "R (€)": list(ACCOUNTS.values())}))
+    with st.expander("Guía de Trailing Stop"):
+        st.markdown(
+            "- **Días 1-2:** no mover el stop (salvo GVS o ExA/ExB: vela a vela).\n"
+            "- **Desde el 3er día:** stop 1% detrás de las 2 velas anteriores, solo si la vela actual "
+            "avanza a favor en precio y rango.\n"
+            "- **GVS que aleja el stop >7-12%:** usar mín/máx relevante en 1h o el 50% del cuerpo, "
+            "en un precio que no termine en 0 ni en 5.\n"
+            "- **Salida/ajuste agresivo:** 3ª GVS en el impulso, Volumen Novato, envolvente en contra "
+            "o vela de reversión fuerte (>60-100%).")
+
+# --- 4. Diario
+with tab4:
+    st.subheader("Diario de operaciones (paper trading)")
+    cols_j = ["Fecha", "Ticker", "Lado", "Entrada", "Stop", "Objetivo", "Acciones",
+              "Salida", "Resultado €", "Error", "Notas"]
+    if "diario" not in st.session_state:
+        st.session_state["diario"] = pd.DataFrame(columns=cols_j)
+    up = st.file_uploader("Cargar diario (CSV)", type="csv")
+    if up is not None and st.button("Cargar este CSV"):
+        st.session_state["diario"] = pd.read_csv(up)
+    with st.form("nuevo", clear_on_submit=True):
+        a, b, c = st.columns(3)
+        f_t, f_l, f_f = a.text_input("Ticker"), b.selectbox("Lado", ["LARGO", "CORTO"]), c.date_input("Fecha")
+        a, b, c = st.columns(3)
+        f_e, f_s, f_o = a.number_input("Entrada", 0.0), b.number_input("Stop", 0.0), c.number_input("Objetivo", 0.0)
+        a, b = st.columns(2)
+        f_a, f_x = a.number_input("Acciones", 0, step=1), b.number_input("Salida (0 = abierta)", 0.0)
+        f_err, f_n = st.selectbox("Error del método", ERRORS), st.text_input("Notas")
+        if st.form_submit_button("Añadir operación"):
+            sg = 1 if f_l == "LARGO" else -1
+            res = round((f_x - f_e) * f_a * sg, 2) if f_x > 0 else None
+            row = dict(zip(cols_j, [str(f_f), f_t.upper(), f_l, f_e, f_s, f_o, f_a, f_x, res, f_err, f_n]))
+            st.session_state["diario"] = pd.concat(
+                [st.session_state["diario"], pd.DataFrame([row])], ignore_index=True)
+    ed = st.data_editor(st.session_state["diario"], num_rows="dynamic", use_container_width=True)
+    st.session_state["diario"] = ed
+    if len(ed):
+        done = pd.to_numeric(ed["Resultado €"], errors="coerce").dropna()
+        if len(done):
+            st.metric("Resultado acumulado", f"{done.sum():,.2f} €",
+                      f"{(done > 0).mean() * 100:.0f}% aciertos")
+        errs = ed["Error"].value_counts()
+        st.bar_chart(errs[errs.index != "Ninguno"]) if (errs.index != "Ninguno").any() else None
+    st.download_button("Descargar diario (CSV)", ed.to_csv(index=False).encode("utf-8"),
+                       "diario_power4.csv", "text/csv")
+    st.caption("Descarga el CSV antes de cerrar o refrescar: Streamlit no guarda datos entre sesiones.")
