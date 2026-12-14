@@ -292,6 +292,57 @@ def detect_all(dd, dw, side, R, min_vol, allow_exc=False):
     return out
 
 
+# ---------------------------------------------------------------- alertas estructurales
+def structural_alerts(dd, far_pct=8.0):
+    """Isla, Trampa, Shakeout, Envolvente en soporte/resistencia y VRI/VVI (sobre las últimas 130 velas)."""
+    out = []
+    t = dd.tail(130)
+    n = len(t)
+    if n < 60:
+        return out
+    Hr, Lr = t["High"].values.astype(float), t["Low"].values.astype(float)
+
+    # Patrón Isla: velas aisladas entre dos huecos opuestos (el último hueco, en las 3 últimas velas)
+    for a in range(max(1, n - 13), n - 1):
+        if Lr[a] > Hr[a - 1]:  # hueco alcista
+            for b in range(a + 1, min(n, a + 11)):
+                if b >= n - 3 and Hr[b] < Lr[b - 1] and Lr[a:b].min() > Hr[a - 1] and Hr[b] < Lr[a:b].min():
+                    out.append(f"Isla techo (bajista, {b - a} velas)")
+        if Hr[a] < Lr[a - 1]:  # hueco bajista
+            for b in range(a + 1, min(n, a + 11)):
+                if b >= n - 3 and Lr[b] > Hr[b - 1] and Hr[a:b].max() < Lr[a - 1] and Lr[b] > Hr[a:b].max():
+                    out.append(f"Isla suelo (alcista, {b - a} velas)")
+
+    for s in (1, -1):
+        O, Hm, Lm, C = mirror(t, s)
+        sma20 = pd.Series(C).rolling(20).mean().values
+        # Trampa / corredor cansado: ruptura en la 5ª+ vela, lejos de la MMS20, negada al día siguiente
+        j, run, k = n - 2, 0, n - 2
+        while k > 0 and C[k] > C[k - 1]:
+            run, k = run + 1, k - 1
+        if run >= 5 and Hm[j] > Hm[j - 5:j].max():
+            dist = (C[j] - sma20[j]) / abs(sma20[j]) * 100
+            if dist >= far_pct and C[-1] < min(O[j], C[j]):
+                out.append("Trampa alcista (riesgo bajista)" if s == 1 else "Trampa bajista (riesgo alcista)")
+        # Pivotes de soporte (en espejo: resistencia para s=-1) de las últimas ~70 velas
+        piv = [i for i in pivots(Lm, 3, False) if n - 70 <= i <= n - 8]
+        # Shakeout: falsa ruptura del nivel recuperada en 1-2 velas
+        for pi in piv:
+            S = Lm[pi]
+            if any(C[q] < S and C[q - 1] >= S for q in (n - 3, n - 2)) and C[-1] > S:
+                out.append("Shakeout alcista (soporte recuperado)" if s == 1
+                           else "Shakeout bajista (resistencia recuperada)")
+                break
+        # Envolvente en soporte/resistencia
+        if C[-1] > O[-1] and O[-2] > C[-2] and O[-1] <= C[-2] and C[-1] >= O[-2]:
+            if any(abs(Lm[-1] - Lm[pi]) / abs(Lm[pi]) <= 0.015 for pi in piv):
+                out.append("Envolvente alcista en soporte" if s == 1 else "Envolvente bajista en resistencia")
+        # VRI / VVI: vela contraria a la tendencia ignorada (el precio cierra más allá de su extremo)
+        if stage(O, Hm, Lm, C) == 2 and O[-2] > C[-2] and C[-1] > Hm[-2]:
+            out.append("VRI vela roja ignorada (sigue al alza)" if s == 1 else "VVI vela verde ignorada (sigue a la baja)")
+    return list(dict.fromkeys(out))
+
+
 # ---------------------------------------------------------------- gráficos
 def make_fig(d, title, levels=None, bars=130):
     c = d["Close"]
@@ -349,20 +400,27 @@ with tab1:
         tickers = tuple(dict.fromkeys(t.strip().upper() for t in tick_txt.split() if t.strip()))
         with st.spinner("Descargando datos..."):
             data = get_many(tickers)
-        rows, bar = [], st.progress(0.0)
+        rows, alert_rows, bar = [], [], st.progress(0.0)
         for k, (t, dd) in enumerate(data.items()):
             bar.progress((k + 1) / len(data))
             try:
                 dw = weekly(dd)
+                liquid = dd["Volume"].rolling(20).mean().iloc[-1] >= min_vol
+                al = structural_alerts(dd) if liquid else []
+                if al:
+                    alert_rows.append({"Ticker": t, "Cierre": round(float(dd["Close"].iloc[-1]), 2),
+                                       "Alertas": "; ".join(al)})
                 for sd in sides:
                     for r in detect_all(dd, dw, sd, R, min_vol, allow_exc):
                         r["Ticker"] = t
                         e = earnings_soon(t)
                         r["Resultados"] = f"🔴 {e} PROHIBIDO mantener" if e else "OK"
+                        r["Alertas"] = "; ".join(al) if al else "-"
                         rows.append(r)
             except Exception:
                 continue
         bar.empty()
+        st.session_state["alerts"] = pd.DataFrame(alert_rows)
         st.session_state["scan"] = (pd.DataFrame(rows).sort_values("Puntos", ascending=False, na_position="last")
                                     if rows else pd.DataFrame())
         st.session_state["scanned"] = len(data)
@@ -373,6 +431,12 @@ with tab1:
             st.warning("Sin oportunidades activas hoy con estos filtros.")
         else:
             st.dataframe(res, use_container_width=True, hide_index=True)
+        al_df = st.session_state.get("alerts", pd.DataFrame())
+        st.subheader("Alertas estructurales")
+        if al_df.empty:
+            st.caption("Sin alertas estructurales hoy.")
+        else:
+            st.dataframe(al_df, use_container_width=True, hide_index=True)
 
 # --- 2. Visor
 with tab2:
@@ -401,6 +465,8 @@ with tab2:
                 st.success(f"Señal {r['Patrón']} activa · {extra}")
             else:
                 st.caption("Sin señal Power 4 activa para este ticker y lado.")
+            for al_txt in structural_alerts(dd):
+                st.warning(f"Alerta estructural: {al_txt}")
             e = earnings_soon(tk)
             if e:
                 st.error(f"Presenta resultados pronto ({e}) — Prohibido mantener posición")
