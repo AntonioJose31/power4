@@ -220,6 +220,7 @@ def make_fig(d, title, levels=None, bars=130):
     for name, val, col in (levels or []):
         fig.add_hline(y=val, line_dash="dash", line_color=col, annotation_text=name, row=1, col=1)
     fig.update_layout(title=title, xaxis_rangeslider_visible=False, height=480,
+                      dragmode="pan",
                       margin=dict(l=5, r=5, t=40, b=5), legend=dict(orientation="h"))
     return fig
 
