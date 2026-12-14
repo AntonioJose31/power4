@@ -343,6 +343,69 @@ def structural_alerts(dd, far_pct=8.0):
     return list(dict.fromkeys(out))
 
 
+# ---------------------------------------------------------------- avisos de cambio de tendencia
+def _trend_events(O, H, L, C, s):
+    """Cambios de etapa sobre arrays espejados (en el gráfico espejado la tendencia vigilada es alcista)."""
+    n = len(C)
+    out = []
+    if n < 70:
+        return out
+    # 1) Fin de etapa: cierre bajo el último mínimo relevante creciente (-> E3) o exhalación que
+    #    elimina 2+ mínimos relevantes crecientes a cierre (-> E4)
+    piv = [i for i in pivots(L, 3, False) if n - 90 <= i <= n - 4]
+    seq = []
+    for i in piv[::-1]:
+        if not seq or L[i] < L[seq[-1]]:
+            seq.append(i)
+        else:
+            break
+    seq = seq[::-1]
+    if len(seq) >= 2 and stage(O[:-1], H[:-1], L[:-1], C[:-1]) == 2:
+        lv = [L[i] for i in seq]
+        if C[-1] < lv[-1] and C[-2] >= lv[-1]:
+            elim = sum(1 for v in lv if C[-1] < v)
+            if s == 1:
+                out.append("Cambio de tendencia: exhalación elimina 2+ mínimos relevantes crecientes (E2 -> E4)"
+                           if elim >= 2 else
+                           "Cambio de tendencia: cierre bajo el último mínimo relevante creciente (E2 -> E3)")
+            else:
+                out.append("Cambio de tendencia: exhalación supera 2+ máximos relevantes decrecientes (E4 -> E2)"
+                           if elim >= 2 else
+                           "Cambio de tendencia: cierre sobre el último máximo relevante decreciente (E4 -> E1)")
+    # 2) Doble techo (doble suelo en el espejo)
+    peaks = [i for i in pivots(H, 3, True) if n - 80 <= i <= n - 4]
+    if len(peaks) >= 2:
+        a, b = peaks[-2], peaks[-1]
+        if (a >= 45 and 5 <= b - a <= 60 and b >= n - 25
+                and abs(H[a] - H[b]) / abs(H[a]) <= 0.015
+                and stage(O[:a + 1], H[:a + 1], L[:a + 1], C[:a + 1]) in (2, 3)
+                and C[-1] < max(H[a], H[b])):
+            valley = L[a:b + 1].min()
+            nombre = "Doble techo" if s == 1 else "Doble suelo"
+            if C[-1] < valley and max(C[-3:-1]) >= valley:
+                out.append(f"{nombre} CONFIRMADO: cierre {'bajo' if s == 1 else 'sobre'} el valle ({s * valley:.2f})")
+            elif C[-1] >= valley:
+                out.append(f"{nombre} en formación (vigila cierre {'bajo' if s == 1 else 'sobre'} {s * valley:.2f})")
+    return out
+
+
+def trend_alerts(dd, dw):
+    """Avisos de cambio de tendencia en diario y semanal; revisa también la vela anterior."""
+    out = []
+    for nombre, d in (("Diario", dd), ("Semanal", dw)):
+        for s in (1, -1):
+            O, H, L, C = mirror(d, s)
+            for cut in (0, 1):  # última vela y la anterior
+                end = len(C) - cut
+                for txt in _trend_events(O[:end], H[:end], L[:end], C[:end], s):
+                    if cut and "en formación" in txt:
+                        continue  # "en formación" solo se muestra con la última vela
+                    out.append(f"{nombre}: {txt}" + (" (ayer)" if cut else ""))
+    out = list(dict.fromkeys(out))
+    hoy = {x for x in out if not x.endswith("(ayer)")}
+    return [x for x in out if not (x.endswith(" (ayer)") and x[:-7] in hoy)]
+
+
 # ---------------------------------------------------------------- gráficos
 def make_fig(d, title, levels=None, bars=130):
     c = d["Close"]
@@ -406,7 +469,7 @@ with tab1:
             try:
                 dw = weekly(dd)
                 liquid = dd["Volume"].rolling(20).mean().iloc[-1] >= min_vol
-                al = structural_alerts(dd) if liquid else []
+                al = (structural_alerts(dd) + trend_alerts(dd, dw)) if liquid else []
                 if al:
                     alert_rows.append({"Ticker": t, "Cierre": round(float(dd["Close"].iloc[-1]), 2),
                                        "Alertas": "; ".join(al)})
@@ -465,7 +528,7 @@ with tab2:
                 st.success(f"Señal {r['Patrón']} activa · {extra}")
             else:
                 st.caption("Sin señal Power 4 activa para este ticker y lado.")
-            for al_txt in structural_alerts(dd):
+            for al_txt in structural_alerts(dd) + trend_alerts(dd, dw):
                 st.warning(f"Alerta estructural: {al_txt}")
             e = earnings_soon(tk)
             if e:
@@ -548,6 +611,20 @@ with tab4:
                       f"{(done > 0).mean() * 100:.0f}% aciertos")
         errs = ed["Error"].value_counts()
         st.bar_chart(errs[errs.index != "Ninguno"]) if (errs.index != "Ninguno").any() else None
+    if st.button("Revisar alertas de mis operaciones abiertas"):
+        abiertas = ed[pd.to_numeric(ed["Salida"], errors="coerce").fillna(0) == 0] if len(ed) else ed
+        if abiertas.empty:
+            st.info("No hay operaciones abiertas (Salida = 0).")
+        for _, row in abiertas.iterrows():
+            tk_ = str(row["Ticker"]).upper().strip()
+            if not tk_ or tk_ == "NAN":
+                continue
+            try:
+                d_ = get_one(tk_)
+                al_ = structural_alerts(d_) + trend_alerts(d_, weekly(d_))
+                (st.warning if al_ else st.success)(f"{tk_} ({row['Lado']}): " + ("; ".join(al_) if al_ else "sin alertas"))
+            except Exception:
+                st.error(f"No pude revisar {tk_}.")
     st.download_button("Descargar diario (CSV)", ed.to_csv(index=False).encode("utf-8"),
                        "diario_power4.csv", "text/csv")
     st.caption("Descarga el CSV antes de cerrar o refrescar: Streamlit no guarda datos entre sesiones.")
