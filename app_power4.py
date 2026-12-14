@@ -188,18 +188,108 @@ def analyze(dd, dw, side, R, min_vol, allow_exc=False):
 
     # Objetivo mínimo: extremo relevante previo a la izquierda
     cands = [s * H[k] for k in pivots(H, 3, True) if (s * H[k] - entry) * s > 0]
-    target = min(cands, key=lambda v: abs(v - entry)) if cands else s * H[-120:].max()
+    target = min(cands, key=lambda v: abs(v - entry)) if cands else None
 
     close_real = float(dd["Close"].iloc[-1])
     return {
-        "Ticker": "", "Lado": side, "Puntos": score, "Cierre": round(close_real, 2),
+        "Ticker": "", "Lado": side, "Patrón": "PC1" if s == 1 else "PV1",
+        "Puntos": score, "Cierre": round(close_real, 2),
         "Velas": n, "Dist MMS20 %": round(dist, 2), "Entrada": round(entry, 2),
-        "Stop": round(stop, 2), "Objetivo": round(float(target), 2),
+        "Entrada máx": round(s * H[-1] * (1 + 0.008 * s), 2),
+        "Stop": round(stop, 2),
+        "Objetivo": round(float(target), 2) if target is not None else None,
         "Riesgo %": round(risk / entry * 100, 2),
-        "R/B": round(abs(target - entry) / risk, 2),
+        "R/B": round(abs(target - entry) / risk, 2) if target is not None else None,
         "Acciones": math.floor(R / risk), "Retroceso %": round(retr * 100),
         "Potenciadores": ", ".join(pots) or "-",
     }
+
+
+# ---------------------------------------------------------------- patrón 1-2-3
+def analyze_123(dd, dw, side, R, min_vol):
+    """Vela 1 = GVS tras consolidación; Vela 2 = 1-3 velas de pausa en el 30% superior de su cuerpo."""
+    s = 1 if side == "LARGO" else -1
+    if len(dd) < 210 or len(dw) < 60:
+        return None
+    if dd["Volume"].rolling(20).mean().iloc[-1] < min_vol:
+        return None
+    O, H, L, C = mirror(dd, s)
+    rng = H - L
+    avg = pd.Series(rng).rolling(20).mean().values
+    sma20 = pd.Series(C).rolling(20).mean().values
+
+    found = None
+    for n in range(1, 31):  # nº de velas de pausa (sin tope de método; 30 es solo el límite de búsqueda)
+        i1 = len(H) - 1 - n
+        if i1 < 30:
+            break
+        body1 = C[i1] - O[i1]
+        # Vela 1: gran vela sólida a favor, rango >= 2x la media de 20 sesiones, mechas pequeñas
+        if body1 <= 0 or rng[i1] < 2 * avg[i1 - 1] or body1 / rng[i1] < 0.7:
+            continue
+        # Consolidación previa (6 velas con rango total contenido)
+        if H[i1 - 6:i1].max() - L[i1 - 6:i1].min() > 4 * avg[i1 - 1]:
+            continue
+        # Pausas: cuerpo dentro del 30% superior del cuerpo de la vela 1 y sin superar el
+        # máximo más alto de la vela 1 y las pausas anteriores (si lo supera, ya activa el patrón)
+        zone_low = C[i1] - 0.3 * body1
+        run_max = H[i1]
+        ok = True
+        for k in range(i1 + 1, len(H)):
+            if min(O[k], C[k]) < zone_low or max(O[k], C[k]) > C[i1] or H[k] > run_max:
+                ok = False
+                break
+            run_max = max(run_max, H[k])
+        if ok:
+            found = (n, i1)
+            break
+    if not found:
+        return None
+    n, i1 = found
+
+    top = H[i1:].max()  # máximo más alto (mínimo más bajo en cortos) de vela 1 y pausas
+    entry = s * top * (1 + 0.003 * s)
+    entry_max = s * top * (1 + 0.008 * s)
+    stop = s * min(L[-1], L[-2]) * (1 - 0.01 * s)
+    risk = abs(entry - stop)
+    if risk == 0:
+        return None
+
+    # Jerarquía: cerca de la MMS20 y sin resistencias inmediatas a la izquierda
+    dist1 = abs(L[i1] - sma20[i1]) / abs(sma20[i1]) * 100
+    near = dist1 <= 3.0
+    margin = 0.05 * abs(H[i1])
+    res = any(H[i1] < H[k] <= H[i1] + margin for k in pivots(H, 3, True) if i1 - 60 <= k < i1 - 3)
+    if near and not res:
+        prio, lot_factor = "Máxima", 1.0
+    elif near:
+        prio, lot_factor = "Alta (resistencia cercana)", 1.0
+    else:
+        prio, lot_factor = "Operable lejos de MMS20: reducir lote 50%", 0.5
+
+    cands = [s * H[k] for k in pivots(H, 3, True) if (s * H[k] - entry) * s > 0]
+    target = min(cands, key=lambda v: abs(v - entry)) if cands else None
+
+    return {
+        "Ticker": "", "Lado": side, "Patrón": "-".join(str(i) for i in range(1, n + 3)),
+        "Puntos": np.nan,
+        "Cierre": round(float(dd["Close"].iloc[-1]), 2), "Velas": n,
+        "Dist MMS20 %": round(dist1, 2), "Entrada": round(entry, 2), "Entrada máx": round(entry_max, 2),
+        "Stop": round(stop, 2),
+        "Objetivo": round(float(target), 2) if target is not None else None,
+        "Riesgo %": round(risk / entry * 100, 2),
+        "R/B": round(abs(target - entry) / risk, 2) if target is not None else None,
+        "Acciones": math.floor(R * lot_factor / risk), "Retroceso %": None,
+        "Potenciadores": "-", "Prioridad": prio, "Semanal": STAGE_NAME[real_stage(dw)],
+    }
+
+
+def detect_all(dd, dw, side, R, min_vol, allow_exc=False):
+    out = []
+    for r in (analyze(dd, dw, side, R, min_vol, allow_exc), analyze_123(dd, dw, side, R, min_vol)):
+        if r:
+            out.append(r)
+    return out
 
 
 # ---------------------------------------------------------------- gráficos
@@ -265,8 +355,7 @@ with tab1:
             try:
                 dw = weekly(dd)
                 for sd in sides:
-                    r = analyze(dd, dw, sd, R, min_vol, allow_exc)
-                    if r:
+                    for r in detect_all(dd, dw, sd, R, min_vol, allow_exc):
                         r["Ticker"] = t
                         e = earnings_soon(t)
                         r["Resultados"] = f"🔴 {e} PROHIBIDO mantener" if e else "OK"
@@ -274,7 +363,7 @@ with tab1:
             except Exception:
                 continue
         bar.empty()
-        st.session_state["scan"] = (pd.DataFrame(rows).sort_values("Puntos", ascending=False)
+        st.session_state["scan"] = (pd.DataFrame(rows).sort_values("Puntos", ascending=False, na_position="last")
                                     if rows else pd.DataFrame())
         st.session_state["scanned"] = len(data)
     if "scan" in st.session_state:
@@ -299,11 +388,17 @@ with tab2:
         else:
             dw = weekly(dd)
             lv = None
-            r = analyze(dd, dw, side_v, R, min_vol, allow_exc) if len(dd) >= 210 else None
+            found = detect_all(dd, dw, side_v, R, min_vol, allow_exc) if len(dd) >= 210 else []
+            r = found[0] if found else None
             if r:
-                lv = [("Entrada", r["Entrada"], "green"), ("Stop", r["Stop"], "red"),
-                      ("Objetivo", r["Objetivo"], "blue")]
-                st.success(f"Señal activa · {r['Puntos']} pts · {r['Potenciadores']}")
+                lv = [("Entrada", r["Entrada"], "green"), ("Stop", r["Stop"], "red")]
+                if r["Objetivo"] is not None and not pd.isna(r["Objetivo"]):
+                    lv.append(("Objetivo", r["Objetivo"], "blue"))
+                else:
+                    st.caption("Sin objetivo a la izquierda (el precio está en máximos/mínimos): fíjalo tú.")
+                extra = (f"{r['Puntos']:.0f} pts · {r['Potenciadores']}" if r["Patrón"] in ("PC1", "PV1")
+                         else f"Prioridad: {r['Prioridad']}")
+                st.success(f"Señal {r['Patrón']} activa · {extra}")
             else:
                 st.caption("Sin señal Power 4 activa para este ticker y lado.")
             e = earnings_soon(tk)
