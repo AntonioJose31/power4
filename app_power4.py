@@ -1,5 +1,6 @@
 """Método Power 4 - Escáner de Swing Trading + Paper Trading (Streamlit)."""
 import math
+import random
 from io import StringIO
 import numpy as np
 import requests
@@ -100,14 +101,14 @@ def mirror(d, s):
 
 
 def pivots(a, k=3, hi=True):
-    out = []
-    for i in range(k, len(a) - k):
-        left, right = a[i - k:i], a[i + 1:i + k + 1]
-        if hi and a[i] > left.max() and a[i] > right.max():
-            out.append(i)
-        if not hi and a[i] < left.min() and a[i] < right.min():
-            out.append(i)
-    return out
+    """Índices de máximos (hi) o mínimos relevantes: estrictamente mayores/menores que k velas a cada lado."""
+    a = np.asarray(a, dtype=float)
+    if len(a) < 2 * k + 1:
+        return []
+    w = np.lib.stride_tricks.sliding_window_view(a, 2 * k + 1)
+    c, left, right = w[:, k], w[:, :k], w[:, k + 1:]
+    ok = (c > left.max(axis=1)) & (c > right.max(axis=1)) if hi else (c < left.min(axis=1)) & (c < right.min(axis=1))
+    return [int(i) + k for i in np.nonzero(ok)[0]]
 
 
 def stage(O, H, L, C):
@@ -614,6 +615,147 @@ def trend_alerts(dd, dw):
     return [x for x in out if not (x.endswith(" (ayer)") and x[:-7] in hoy)]
 
 
+# ---------------------------------------------------------------- backtest
+def run_backtest(data, start, capital, risk, max_pos, max_days, commission, sides, allow_exc, min_vol, progress=None):
+    """Simula el método día a día usando solo datos hasta cada fecha. Devuelve (operaciones, curva de capital, resumen)."""
+    arr = {t: tuple(d[c].values.astype(float) for c in ("Open", "High", "Low", "Close")) for t, d in data.items()}
+    idx_map = {t: {ts: i for i, ts in enumerate(d.index)} for t, d in data.items()}
+    cal = sorted(set().union(*[set(d.index) for d in data.values()]))
+    cal = [x for x in cal if x >= pd.Timestamp(start)]
+    open_, pending, trades, equity = {}, [], [], []
+    st_ = {"realized": 0.0, "placed": 0, "filled": 0}
+
+    def invested():
+        return sum(p_["fill"] * p_["shares"] for p_ in open_.values())
+
+    def close_trade(t, pos, dt, price, reason):
+        pnl = pos["sgn"] * (price - pos["fill"]) * pos["shares"] - 2 * commission
+        st_["realized"] += pnl
+        risk_eur = abs(pos["fill"] - pos["stop0"]) * pos["shares"]
+        trades.append({
+            "Ticker": t, "Lado": pos["side"], "Patrón": pos["pattern"], "Fecha señal": pos["sig_date"].date(),
+            "Fecha entrada": pos["entry_date"].date(), "Entrada": round(pos["fill"], 2),
+            "Stop inicial": round(pos["stop0"], 2), "Acciones": pos["shares"],
+            "Fecha salida": dt.date(), "Salida": round(price, 2), "Motivo": reason, "Días": pos["k"],
+            "Resultado €": round(pnl, 2), "R": round(pnl / risk_eur, 2) if risk_eur else 0.0,
+        })
+        del open_[t]
+
+    for di, dt in enumerate(cal):
+        # a) gestionar posiciones abiertas antes de hoy: stop, tiempo y trailing
+        for t, pos in list(open_.items()):
+            p = idx_map[t].get(dt)
+            if p is None:
+                continue
+            O_, H_, L_, C_ = arr[t]
+            pos["k"] += 1
+            pos["last"] = C_[p]
+            sgn, stop, exit_price, reason = pos["sgn"], pos["stop"], None, ""
+            if sgn == 1 and O_[p] <= stop or sgn == -1 and O_[p] >= stop:
+                exit_price, reason = O_[p], "Stop (hueco)"
+            elif sgn == 1 and L_[p] <= stop or sgn == -1 and H_[p] >= stop:
+                exit_price, reason = stop, "Stop"
+            elif max_days and pos["k"] >= max_days:
+                exit_price, reason = C_[p], f"Tiempo ({max_days} días)"
+            elif pos["k"] >= 3 and p >= 2:  # tras 2 días de holgura, trailing si la vela avanza en precio y rango
+                if sgn == 1 and H_[p] > H_[p - 1] and L_[p] > L_[p - 1]:
+                    pos["stop"] = max(stop, min(L_[p - 1], L_[p - 2]) * 0.99)
+                elif sgn == -1 and H_[p] < H_[p - 1] and L_[p] < L_[p - 1]:
+                    pos["stop"] = min(stop, max(H_[p - 1], H_[p - 2]) * 1.01)
+            if exit_price is not None:
+                close_trade(t, pos, dt, exit_price, reason)
+        # b) ejecutar las órdenes de ayer
+        for od in pending:
+            t = od["ticker"]
+            p = idx_map[t].get(dt)
+            if t in open_ or p is None or len(open_) >= max_pos:
+                continue
+            o, h, l, c = (a_[p] for a_ in arr[t])
+            sgn, E, M = od["sgn"], od["entry"], od["entry_max"]
+            if sgn == 1:
+                fill = None if o > M else (o if o >= E else (E if h >= E else None))
+            else:
+                fill = None if o < M else (o if o <= E else (E if l <= E else None))
+            if fill is None:
+                continue
+            stop0 = min(l, od["sig_low"]) * 0.99 if sgn == 1 else max(h, od["sig_high"]) * 1.01
+            if sgn * (fill - stop0) <= 0:
+                continue
+            if fill * od["shares"] > capital + st_["realized"] - invested():
+                continue
+            open_[t] = {"side": od["side"], "sgn": sgn, "pattern": od["pattern"], "sig_date": od["sig_date"],
+                        "entry_date": dt, "fill": fill, "shares": od["shares"], "stop": stop0, "stop0": stop0,
+                        "k": 1, "last": c}
+            st_["filled"] += 1
+        pending = []
+        # c) valorar la cartera al cierre
+        unreal = sum(p_["sgn"] * (p_["last"] - p_["fill"]) * p_["shares"] for p_ in open_.values())
+        equity.append((dt, capital + st_["realized"] + unreal))
+        # d) buscar señales al cierre de hoy -> órdenes para mañana
+        if di < len(cal) - 1 and len(open_) < max_pos:
+            best = {}
+            for t, d in data.items():
+                p = idx_map[t].get(dt)
+                if t in open_ or p is None or p < 329:
+                    continue
+                sl = d.iloc[p - 329:p + 1]
+                dw = weekly(sl)
+                for sd in sides:
+                    for r in detect_all(sl, dw, sd, risk, min_vol, allow_exc):
+                        if "ACTIVADA" in str(r.get("Prioridad", "")) or r["Acciones"] < 1:
+                            continue
+                        pts = 0 if pd.isna(r["Puntos"]) else r["Puntos"]
+                        rb = r["R/B"] if r["R/B"] is not None and not pd.isna(r["R/B"]) else 0
+                        if t not in best or (pts, rb) > best[t][0]:
+                            best[t] = ((pts, rb), sd, r, p)
+            cash = capital + st_["realized"] - invested()
+            slots = max_pos - len(open_)
+            for t, (_, sd, r, p) in sorted(best.items(), key=lambda kv: kv[1][0], reverse=True):
+                if len(pending) >= slots:
+                    break
+                cost = r["Entrada"] * r["Acciones"]
+                if cost > cash:
+                    continue
+                cash -= cost
+                _, H_, L_, _ = arr[t]
+                pending.append({"ticker": t, "side": sd, "sgn": 1 if sd == "LARGO" else -1, "pattern": r["Patrón"],
+                                "entry": r["Entrada"], "entry_max": r["Entrada máx"], "shares": int(r["Acciones"]),
+                                "sig_low": L_[p], "sig_high": H_[p], "sig_date": dt})
+            st_["placed"] += len(pending)
+        if progress:
+            progress((di + 1) / len(cal), dt)
+
+    if cal:
+        for t, pos in list(open_.items()):
+            close_trade(t, pos, cal[-1], pos["last"], "Abierta (valorada al último cierre)")
+    tdf = pd.DataFrame(trades)
+    eq = pd.Series({d_: v for d_, v in equity}, dtype=float)
+    return tdf, eq, backtest_stats(tdf, eq, capital, st_)
+
+
+def backtest_stats(tdf, eq, capital, st_):
+    out = {"ordenes": st_["placed"], "ejecutadas": st_["filled"], "n": len(tdf)}
+    if tdf.empty:
+        return out
+    win = tdf[tdf["Resultado €"] > 0]
+    loss = tdf[tdf["Resultado €"] <= 0]
+    gw, gl = win["Resultado €"].sum(), abs(loss["Resultado €"].sum())
+    peak = eq.cummax()
+    out.update({
+        "total": round(float(tdf["Resultado €"].sum()), 2),
+        "rend_pct": round(float(tdf["Resultado €"].sum()) / capital * 100, 2),
+        "aciertos": round(len(win) / len(tdf) * 100, 1),
+        "ganancia_media": round(float(win["Resultado €"].mean()), 2) if len(win) else 0.0,
+        "perdida_media": round(float(loss["Resultado €"].mean()), 2) if len(loss) else 0.0,
+        "pf": round(gw / gl, 2) if gl else None,
+        "esperanza_R": round(float(tdf["R"].mean()), 2),
+        "dd_eur": round(float((eq - peak).min()), 2),
+        "dd_pct": round(float((eq / peak - 1).min() * 100), 2),
+        "dias_medios": round(float(tdf["Días"].mean()), 1),
+    })
+    return out
+
+
 # ---------------------------------------------------------------- gráficos
 def make_fig(d, title, levels=None, bars=130):
     c = d["Close"]
@@ -668,7 +810,7 @@ with st.sidebar:
         SHAPE["r_width"] = st.number_input("Redondeado: velas mín. en el vértice", 3, 12, SHAPE["r_width"])
         SHAPE["r_slope"] = st.number_input("Redondeado: pendiente máxima", 0.05, 1.0, SHAPE["r_slope"], 0.05)
 
-tab1, tab2, tab3, tab4 = st.tabs(["🔎 Escáner", "📊 Visor", "🧮 Calculadora", "📒 Diario"])
+tab1, tab2, tab3, tab4, tab5 = st.tabs(["🔎 Escáner", "📊 Visor", "🧮 Calculadora", "📒 Diario", "🧪 Backtest"])
 
 # --- 1. Escáner
 with tab1:
@@ -867,3 +1009,83 @@ with tab4:
     st.download_button("Descargar diario (CSV)", ed.to_csv(index=False).encode("utf-8"),
                        "diario_power4.csv", "text/csv")
     st.caption("Descarga el CSV antes de cerrar o refrescar: Streamlit no guarda datos entre sesiones.")
+
+
+# --- 5. Backtest
+with tab5:
+    st.subheader("Backtest del método")
+    st.caption("Simula día a día usando solo los datos disponibles en cada fecha y mide qué habría pasado.")
+    c1, c2 = st.columns(2)
+    bt_start = c1.date_input("Desde", value=pd.Timestamp(2026, 1, 2).date(), min_value=pd.Timestamp(2025, 1, 1).date())
+    bt_cap = c2.number_input("Capital inicial (€)", value=10000.0, step=1000.0)
+    c1, c2 = st.columns(2)
+    bt_risk = c1.number_input("Riesgo por operación (€)", value=100.0, step=10.0)
+    bt_maxpos = c2.number_input("Máx. operaciones abiertas", 1, 20, 5)
+    c1, c2 = st.columns(2)
+    bt_days = c1.number_input("Salida por tiempo (días, 0 = sin límite)", 0, 60, 10)
+    bt_comm = c2.number_input("Comisión por operación (€)", value=0.0, step=0.5)
+    bt_src = st.radio("Acciones a probar", ["Lista del Escáner", "S&P 500", "NASDAQ 100"], horizontal=True)
+    bt_n = st.number_input("Máx. acciones (más acciones = más tiempo)", 5, 500, 40)
+    bt_sides = st.multiselect("Lados", ["LARGO", "CORTO"], default=["LARGO", "CORTO"], key="bt_sides")
+    st.warning("Puede tardar varios minutos: con 40 acciones y un año de datos, calcula unos 3-6 minutos. "
+               "No cierres la pantalla mientras corre.")
+    if st.button("Lanzar backtest", type="primary"):
+        if bt_src == "Lista del Escáner":
+            lista = tuple(dict.fromkeys(t.strip().upper() for t in tick_txt.split() if t.strip()))
+        else:
+            try:
+                lista = index_tickers("sp500" if bt_src == "S&P 500" else "ndx")
+            except Exception:
+                lista = ()
+                st.error("No pude descargar la lista del índice. Usa la lista del Escáner.")
+        if len(lista) > bt_n:
+            lista = tuple(random.Random(0).sample(list(lista), int(bt_n)))
+        if lista and bt_sides:
+            chunks = [lista[i:i + 100] for i in range(0, len(lista), 100)]
+            data, dbar = {}, st.progress(0.0, text="Descargando datos...")
+            for i, ch in enumerate(chunks):
+                data.update(get_many(tuple(ch), "3y"))
+                dbar.progress((i + 1) / len(chunks), text=f"Descargando datos... {i + 1}/{len(chunks)}")
+            dbar.empty()
+            sbar = st.progress(0.0, text="Simulando...")
+            tdf, eq, stats = run_backtest(
+                data, bt_start, bt_cap, bt_risk, int(bt_maxpos), int(bt_days), bt_comm, bt_sides,
+                allow_exc, min_vol, progress=lambda f, d: sbar.progress(f, text=f"Simulando... {d.date()}"))
+            sbar.empty()
+            st.session_state["bt"] = (tdf, eq, stats, len(data), bt_cap)
+    if "bt" in st.session_state:
+        tdf, eq, stats, nt, cap_ = st.session_state["bt"]
+        st.markdown(f"**Resultado** · {nt} acciones · órdenes colocadas {stats['ordenes']} · ejecutadas {stats['ejecutadas']}")
+        if tdf.empty:
+            st.info("Sin operaciones en este periodo con estos parámetros.")
+        else:
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Resultado", f"{stats['total']:,.0f} €", f"{stats['rend_pct']}%")
+            m2.metric("Acierto", f"{stats['aciertos']}%", f"{stats['n']} operaciones", delta_color="off")
+            m3.metric("Factor de beneficio", "∞" if stats["pf"] is None else stats["pf"])
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Esperanza (R)", stats["esperanza_R"])
+            m2.metric("Ganancia / pérdida media", f"{stats['ganancia_media']:.0f} / {stats['perdida_media']:.0f} €")
+            m3.metric("Caída máxima", f"{stats['dd_eur']:,.0f} €", f"{stats['dd_pct']}%", delta_color="off")
+            st.line_chart(eq.rename("Capital (€)"))
+            g = tdf.groupby("Patrón").agg(Operaciones=("R", "size"), Aciertos=("Resultado €", lambda x: f"{(x > 0).mean() * 100:.0f}%"),
+                                          Total=("Resultado €", "sum"), R_medio=("R", "mean")).round(2)
+            st.markdown("**Por patrón**")
+            st.dataframe(g, use_container_width=True)
+            st.markdown("**Operaciones**")
+            st.dataframe(tdf, use_container_width=True, hide_index=True)
+            st.download_button("Descargar operaciones (CSV)", tdf.to_csv(index=False).encode("utf-8"),
+                               "backtest_power4.csv", "text/csv")
+    with st.expander("Qué supone esta simulación (léelo antes de fiarte del resultado)"):
+        st.markdown(
+            "- Cada día se buscan señales **solo con datos hasta ese cierre**; la orden se coloca para el día siguiente.\n"
+            "- Entrada: se ejecuta en el precio de disparo; si abre con hueco superior al 0,8%, no se persigue.\n"
+            "- Stop inicial: mínimo (máximo en cortos) entre el día de entrada y el previo, ±1%. El lote se calcula antes con el stop previsto.\n"
+            "- Trailing: 2 días sin mover; desde el 3º, 1% tras las 2 velas anteriores si la vela avanza en precio y rango. "
+            "No se aplican las reglas especiales de GVS ni de salida inmediata.\n"
+            "- Si en un mismo día el precio toca el stop, se sale en el stop (o en la apertura si hay hueco).\n"
+            "- **No se aplica el filtro de resultados (earnings)** ni comisiones/deslizamiento, salvo la comisión que pongas.\n"
+            "- **Sesgo de la lista:** las listas son los componentes de hoy, así que las acciones que salieron del índice no están. "
+            "Eso suele favorecer el resultado.\n"
+            "- Con pocas operaciones, el porcentaje de acierto no es fiable. Una muestra pequeña no demuestra nada.\n"
+            "- Se ignoran las señales ya activadas (ruptura del mismo día) y se elige por puntuación si hay más señales que huecos o capital.")
