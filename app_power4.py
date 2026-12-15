@@ -1,6 +1,8 @@
 """Método Power 4 - Escáner de Swing Trading + Paper Trading (Streamlit)."""
 import math
+from io import StringIO
 import numpy as np
+import requests
 import pandas as pd
 import streamlit as st
 import yfinance as yf
@@ -18,6 +20,8 @@ DEFAULT_TICKERS = (
 ACCOUNTS = {10000: 60, 20000: 120, 50000: 150, 100000: 300}
 ERRORS = ["Ninguno", "Entrada anticipada", "Entrada tardía", "No fijar stop",
           "Error de plataforma", "Presentación de resultados", "Entrada impulsiva"]
+# Umbrales de forma (V / redondeado). Unidad: rangos medios de vela por vela. Ajustables en la barra lateral.
+SHAPE = {"tol": 0.5, "v_width": 2, "v_slope": 0.5, "r_width": 4, "r_slope": 0.35}
 STAGE_NAME = {1: "E1 Base", 2: "E2 Alcista", 3: "E3 Techo", 4: "E4 Bajista"}
 MIRROR_STAGE = {1: 3, 2: 4, 3: 1, 4: 2}
 
@@ -36,8 +40,8 @@ def get_one(ticker):
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def get_many(tickers):
-    raw = yf.download(list(tickers), period="5y", auto_adjust=True,
+def get_many(tickers, period="5y"):
+    raw = yf.download(list(tickers), period=period, auto_adjust=True,
                       group_by="ticker", progress=False, threads=True)
     out = {}
     for t in tickers:
@@ -49,6 +53,22 @@ def get_many(tickers):
         except Exception:
             pass
     return out
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def index_tickers(name):
+    """Componentes del S&P 500 ('sp500') o del NASDAQ 100 ('ndx') desde Wikipedia. Si falla, lanza error (no se cachea)."""
+    url, col, minimo = {
+        "sp500": ("https://en.wikipedia.org/wiki/List_of_S%26P_500_companies", "Symbol", 400),
+        "ndx": ("https://en.wikipedia.org/wiki/Nasdaq-100", "Ticker", 80),
+    }[name]
+    html = requests.get(url, headers={"User-Agent": "Mozilla/5.0 (power4-scanner)"}, timeout=20).text
+    for tb in pd.read_html(StringIO(html)):
+        if col in tb.columns:
+            lista = tuple(dict.fromkeys(str(x).strip().upper().replace(".", "-") for x in tb[col].dropna()))
+            if len(lista) >= minimo:
+                return lista
+    raise ValueError("lista no encontrada")
 
 
 def weekly(d):
@@ -104,8 +124,9 @@ def stage(O, H, L, C):
         return 2
     if g20 < -0.004 and g40 < 0 and C[-1] < s20[-1]:
         return 4
-    prev = (s20[-6] - s20[-16]) / abs(s20[-16])
-    return 3 if prev > 0 else 1
+    ref = s20[-36] if len(s20) >= 36 and not np.isnan(s20[-36]) else s20[-16]
+    prev = (s20[-6] - ref) / abs(ref)
+    return 3 if prev > 0.02 else 1  # venía de una subida clara -> techo; si no -> base
 
 
 def real_stage(d, side="LARGO"):
@@ -284,9 +305,156 @@ def analyze_123(dd, dw, side, R, min_vol):
     }
 
 
+# ---------------------------------------------------------------- acunamiento / PRCA-PRCB / transiciones
+def analyze_cradle(dd, dw, side, R, min_vol):
+    """Acunamiento: mínimos sobre la MMS20 sin cortarla (máximos bajo ella en cortos); no se alejan >1% dos velas seguidas.
+    E2 + volumen decreciente -> PRCA/PRCB. E1 (o E3 en cortos) con extremos crecientes -> Transición A/C."""
+    s = 1 if side == "LARGO" else -1
+    if len(dd) < 210 or len(dw) < 60:
+        return None
+    if dd["Volume"].rolling(20).mean().iloc[-1] < min_vol:
+        return None
+    O, H, L, C = mirror(dd, s)
+    V = dd["Volume"].values.astype(float)
+    cs = pd.Series(C)
+    sma20, sma200 = cs.rolling(20).mean().values, cs.rolling(200).mean().values
+    n = len(C)
+
+    for off in (1, 0):  # 1 = ruptura hoy sobre un acunamiento que acabó ayer; 0 = acunamiento pendiente
+        end = n - 1 - off
+        run, k, far_next = 0, end, False
+        while k >= 0 and run < 15 and not np.isnan(sma20[k]) and L[k] > sma20[k]:
+            far = (L[k] - sma20[k]) / abs(sma20[k]) > 0.01
+            if far and far_next:
+                break
+            run, far_next, k = run + 1, far, k - 1
+        if run < 2:
+            continue
+        st = end - run + 1
+        stg = stage(O[:end + 1], H[:end + 1], L[:end + 1], C[:end + 1])
+        vol = V[st:end + 1]
+        runmax = H[st:end + 1].max()
+        if stg == 2:
+            tipo = "PRCA" if s == 1 else "PRCB"
+            dec = (np.polyfit(np.arange(run), vol, 1)[0] < 0) if run >= 3 else vol[-1] < vol[0]
+            if not dec:
+                continue
+        elif stg == 1:
+            tipo = "Transición A" if s == 1 else "Transición C"
+            if not L[end] > L[st]:  # extremos crecientes
+                continue
+        else:
+            continue
+
+        piv = [i for i in pivots(H, 3, True) if n - 120 <= i <= n - 4]
+        res = [H[i] for i in piv if H[i] > runmax]
+        rmayor = min(res) if res else runmax  # Resistencia (Soporte en cortos) Mayor más cercana
+        trigger = runmax if tipo.startswith("PRC") else rmayor
+        entry = s * trigger * (1 + 0.003 * s)
+        entry_max = s * trigger * (1 + 0.008 * s)
+        if off == 1:
+            if not ((s * H[-1] - entry) * s >= 0 and (tipo.startswith("Trans") or V[-1] > vol.mean())):
+                continue
+            estado = "ACTIVADA hoy" + (" con volumen" if tipo.startswith("PRC") else "")
+        else:
+            estado = "Pendiente: vigilar rotura"
+        stop = s * min(L[-1], L[-2]) * (1 - 0.01 * s)
+        risk = abs(entry - stop)
+        if risk == 0:
+            continue
+        cands = [s * H[i] for i in pivots(H, 3, True) if (s * H[i] - entry) * s > 0]
+        target = min(cands, key=lambda v: abs(v - entry)) if cands else None
+        gap200 = (sma200[-1] - C[-1]) / abs(C[-1]) * 100
+        if gap200 < 0:
+            m200 = "MMS200 a favor"
+        elif gap200 <= 3:
+            m200 = f"MMS200 frena ({gap200:.1f}% por delante)"
+        else:
+            m200 = "MMS200 en contra (lejos)"
+        notas = f"{m200}; volumen pausa {'decreciente' if (run < 3 and vol[-1] < vol[0]) or (run >= 3 and np.polyfit(np.arange(run), vol, 1)[0] < 0) else 'no decreciente'}"
+        return {
+            "Ticker": "", "Lado": side, "Patrón": tipo, "Puntos": np.nan,
+            "Cierre": round(float(dd["Close"].iloc[-1]), 2), "Velas": run,
+            "Dist MMS20 %": round((L[-1] - sma20[-1]) / abs(sma20[-1]) * 100, 2),
+            "Entrada": round(entry, 2), "Entrada máx": round(entry_max, 2), "Stop": round(stop, 2),
+            "Objetivo": round(float(target), 2) if target is not None else None,
+            "Riesgo %": round(risk / entry * 100, 2),
+            "R/B": round(abs(target - entry) / risk, 2) if target is not None else None,
+            "Acciones": math.floor(R / risk), "Retroceso %": None, "Potenciadores": "-",
+            "Prioridad": estado, "Semanal": STAGE_NAME[real_stage(dw)], "Notas": notas,
+        }
+    return None
+
+
+# ---------------------------------------------------------------- explosivos contra-tendencia ExA / ExB
+def analyze_explosive(dd, dw, side, R, min_vol):
+    """ExA (largo) / ExB (corto): precio >=10% lejos de la MMS20, 5+ velas seguidas, semanal+diario alineados
+    en contra de la operación, vela de giro y volumen novato (>= 2x la media)."""
+    s = 1 if side == "LARGO" else -1
+    if len(dd) < 210 or len(dw) < 60:
+        return None
+    if dd["Volume"].rolling(20).mean().iloc[-1] < min_vol:
+        return None
+    O, H, L, C = mirror(dd, s)
+    if stage(*mirror(dw, s)) != 4 or stage(O, H, L, C) != 4:   # tendencia en contra de la operación
+        return None
+    V = dd["Volume"].values.astype(float)
+    sma20 = pd.Series(C).rolling(20).mean().values
+    ext = (sma20[-1] - C[-1]) / abs(sma20[-1]) * 100
+    if ext < 10:
+        return None
+    run, k = 0, len(C) - 2
+    while k > 0 and C[k] < C[k - 1]:
+        run, k = run + 1, k - 1
+    if run < 5:
+        return None
+    body, rng = abs(C[-1] - O[-1]), H[-1] - L[-1]
+    avg_rng = float(np.mean(H[-21:-1] - L[-21:-1]))
+    giro = []
+    if min(O[-1], C[-1]) - L[-1] > body:
+        giro.append("cola de giro")
+    if rng > 0 and body <= 0.1 * rng:
+        giro.append("doji")
+    if rng <= 0.7 * avg_rng:
+        giro.append("VRE")
+    elif body <= 0.25 * avg_rng:
+        giro.append("VCE")
+    if O[-1] < L[-2] and C[-1] > O[-1]:
+        giro.append("hueco novato")
+    if not giro:
+        return None
+    vsma = float(np.mean(V[-21:-1]))
+    if vsma <= 0 or V[-1] < 2 * vsma:
+        return None
+    n = len(C)
+    entry = s * H[-1] * (1 + 0.003 * s)
+    entry_max = s * H[-1] * (1 + 0.008 * s)
+    stop = s * min(L[-1], L[-2]) * (1 - 0.01 * s)
+    risk = abs(entry - stop)
+    if risk == 0:
+        return None
+    cands = [s * H[i] for i in pivots(H, 3, True) if (s * H[i] - entry) * s > 0]
+    target = min(cands, key=lambda v: abs(v - entry)) if cands else None
+    return {
+        "Ticker": "", "Lado": side, "Patrón": "ExA" if s == 1 else "ExB", "Puntos": np.nan,
+        "Cierre": round(float(dd["Close"].iloc[-1]), 2), "Velas": run,
+        "Dist MMS20 %": round(-ext, 2), "Entrada": round(entry, 2), "Entrada máx": round(entry_max, 2),
+        "Stop": round(stop, 2),
+        "Objetivo": round(float(target), 2) if target is not None else None,
+        "Riesgo %": round(risk / entry * 100, 2),
+        "R/B": round(abs(target - entry) / risk, 2) if target is not None else None,
+        "Acciones": math.floor(R / risk), "Retroceso %": None, "Potenciadores": "-",
+        "Prioridad": "Contra tendencia (~5% de la operativa): stop vela a vela",
+        "Semanal": STAGE_NAME[real_stage(dw)],
+        "Notas": f"Extensión {ext:.1f}% de MMS20 (en {s * sma20[-1]:.2f}); {run} velas seguidas; "
+                 f"giro: {', '.join(giro)}; volumen x{V[-1] / vsma:.1f}",
+    }
+
+
 def detect_all(dd, dw, side, R, min_vol, allow_exc=False):
     out = []
-    for r in (analyze(dd, dw, side, R, min_vol, allow_exc), analyze_123(dd, dw, side, R, min_vol)):
+    for r in (analyze(dd, dw, side, R, min_vol, allow_exc), analyze_123(dd, dw, side, R, min_vol),
+              analyze_cradle(dd, dw, side, R, min_vol), analyze_explosive(dd, dw, side, R, min_vol)):
         if r:
             out.append(r)
     return out
@@ -389,12 +557,52 @@ def _trend_events(O, H, L, C, s):
     return out
 
 
+# ---------------------------------------------------------------- formas: V y redondeado
+def _shape_events(O, H, L, C, s):
+    """Vuelta en V o techo/suelo redondeado alrededor del último máximo relevante (en el gráfico espejado)."""
+    n = len(C)
+    out = []
+    if n < 70:
+        return out
+    piv = [i for i in pivots(H, 3, True) if n - 30 <= i <= n - 4]
+    if not piv:
+        return out
+    p = piv[-1]
+    if p < 45 or stage(O[:p + 1], H[:p + 1], L[:p + 1], C[:p + 1]) not in (2, 3):
+        return out
+    avg = float(np.mean(H[-20:] - L[-20:]))
+    if avg <= 0:
+        return out
+    lw, rw = min(8, p), min(8, n - 1 - p)
+    sl = (C[p] - C[p - lw]) / lw / avg   # velocidad de subida hasta el vértice (rangos por vela)
+    sr = (C[p] - C[p + rw]) / rw / avg   # velocidad de bajada desde el vértice
+    if sl <= 0 or sr <= 0:
+        return out
+    win = C[p - lw:p + rw + 1]
+    ancho = int((win >= win.max() - SHAPE["tol"] * avg).sum())  # velas pegadas al vértice
+    hace = n - 1 - p
+    if ancho <= SHAPE["v_width"] and sl >= SHAPE["v_slope"] and sr >= SHAPE["v_slope"]:
+        out.append(f"{'Vuelta en V invertida (posible techo)' if s == 1 else 'Vuelta en V (posible suelo)'}, "
+                   f"vértice hace {hace} velas")
+    elif ancho >= SHAPE["r_width"] and sl <= SHAPE["r_slope"] and sr <= SHAPE["r_slope"]:
+        x = np.arange(len(win))
+        a2, b2, c2 = np.polyfit(x, win, 2)
+        ss_res = float(np.sum((win - np.polyval([a2, b2, c2], x)) ** 2))
+        ss_tot = float(np.sum((win - win.mean()) ** 2)) or 1e-9
+        if a2 < 0 and 1 - ss_res / ss_tot >= 0.7:
+            out.append(f"{'Techo redondeado (posible)' if s == 1 else 'Suelo redondeado (posible)'}, "
+                       f"vértice hace {hace} velas")
+    return out
+
+
 def trend_alerts(dd, dw):
     """Avisos de cambio de tendencia en diario y semanal; revisa también la vela anterior."""
     out = []
     for nombre, d in (("Diario", dd), ("Semanal", dw)):
         for s in (1, -1):
             O, H, L, C = mirror(d, s)
+            for txt in _shape_events(O, H, L, C, s):
+                out.append(f"{nombre}: {txt}")
             for cut in (0, 1):  # última vela y la anterior
                 end = len(C) - cut
                 for txt in _trend_events(O[:end], H[:end], L[:end], C[:end], s):
@@ -452,6 +660,13 @@ with st.sidebar:
     R = st.number_input("Riesgo máximo R (€)", value=float(ACCOUNTS[cap]), step=10.0)
     min_vol = st.number_input("Liquidez mín. (MMS20 volumen)", value=300000, step=50000)
     allow_exc = st.checkbox("Permitir 2 o 6 velas (excepcional)")
+    with st.expander("Ajuste de formas (V / redondeado)"):
+        st.caption("Unidades: rangos medios de vela. Ajusta mirando el gráfico.")
+        SHAPE["tol"] = st.number_input("Tolerancia al vértice", 0.1, 2.0, SHAPE["tol"], 0.1)
+        SHAPE["v_width"] = st.number_input("V: velas máx. en el vértice", 1, 4, SHAPE["v_width"])
+        SHAPE["v_slope"] = st.number_input("V: pendiente mínima", 0.1, 2.0, SHAPE["v_slope"], 0.05)
+        SHAPE["r_width"] = st.number_input("Redondeado: velas mín. en el vértice", 3, 12, SHAPE["r_width"])
+        SHAPE["r_slope"] = st.number_input("Redondeado: pendiente máxima", 0.05, 1.0, SHAPE["r_slope"], 0.05)
 
 tab1, tab2, tab3, tab4 = st.tabs(["🔎 Escáner", "📊 Visor", "🧮 Calculadora", "📒 Diario"])
 
@@ -459,11 +674,14 @@ tab1, tab2, tab3, tab4 = st.tabs(["🔎 Escáner", "📊 Visor", "🧮 Calculado
 with tab1:
     tick_txt = st.text_area("Tickers (separados por espacio)", DEFAULT_TICKERS, height=100)
     sides = st.multiselect("Lados", ["LARGO", "CORTO"], default=["LARGO", "CORTO"])
-    if st.button("Escanear mercado", type="primary"):
-        tickers = tuple(dict.fromkeys(t.strip().upper() for t in tick_txt.split() if t.strip()))
-        with st.spinner("Descargando datos..."):
-            data = get_many(tickers)
-        rows, alert_rows, bar = [], [], st.progress(0.0)
+    def run_scan(tickers, label):
+        chunks = [tickers[i:i + 100] for i in range(0, len(tickers), 100)]
+        data, dbar = {}, st.progress(0.0, text="Descargando datos...")
+        for i, ch in enumerate(chunks):
+            data.update(get_many(tuple(ch), "3y"))
+            dbar.progress((i + 1) / len(chunks), text=f"Descargando datos... {i + 1}/{len(chunks)}")
+        dbar.empty()
+        rows, alert_rows, bar = [], [], st.progress(0.0, text="Analizando...")
         for k, (t, dd) in enumerate(data.items()):
             bar.progress((k + 1) / len(data))
             try:
@@ -487,9 +705,30 @@ with tab1:
         st.session_state["scan"] = (pd.DataFrame(rows).sort_values("Puntos", ascending=False, na_position="last")
                                     if rows else pd.DataFrame())
         st.session_state["scanned"] = len(data)
+        st.session_state["requested"] = len(tickers)
+        st.session_state["scan_label"] = label
+
+    c1, c2, c3 = st.columns(3)
+    go_list = c1.button("Escanear lista", type="primary")
+    go_sp = c2.button("S&P 500")
+    go_ndx = c3.button("NASDAQ 100")
+    if go_list:
+        run_scan(tuple(dict.fromkeys(t.strip().upper() for t in tick_txt.split() if t.strip())),
+                 "Lista personalizada")
+    elif go_sp or go_ndx:
+        nombre = "S&P 500" if go_sp else "NASDAQ 100"
+        try:
+            lista = index_tickers("sp500" if go_sp else "ndx")
+        except Exception:
+            st.error("No pude descargar la lista de componentes. Pega los tickers en el cuadro "
+                     "y usa «Escanear lista».")
+        else:
+            st.info(f"{nombre}: {len(lista)} acciones. Puede tardar varios minutos.")
+            run_scan(lista, nombre)
     if "scan" in st.session_state:
         res = st.session_state["scan"]
-        st.caption(f"Acciones analizadas: {st.session_state['scanned']}")
+        st.caption(f"{st.session_state.get('scan_label', '')}: analizadas {st.session_state['scanned']} "
+                   f"de {st.session_state.get('requested', st.session_state['scanned'])}")
         if res.empty:
             st.warning("Sin oportunidades activas hoy con estos filtros.")
         else:
